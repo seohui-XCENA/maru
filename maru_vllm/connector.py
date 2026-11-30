@@ -30,6 +30,7 @@ import time
 from collections import OrderedDict, deque
 from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field, is_dataclass, replace
 from typing import TYPE_CHECKING, Any
 
@@ -704,18 +705,11 @@ class _LeasedBatch:
 
 @dataclass(eq=False)
 class _NodeRead:
-    """A maru_node load whose last batch's READ is in flight: the loader
-    thread takes the answer later (``_finish_node_read``) and queues the
-    batch's copies then. The load's earlier batches stay in ``load``."""
+    """A deferred load's last READ and the work that consumes its result."""
 
-    load: _LeasedLoad
-    batch: _LeasedBatch
-    # The batch's retrieve: done() once the node answered
+    req_meta: MaruReqMeta
     started: Any
-
-    @property
-    def req_meta(self) -> MaruReqMeta:
-        return self.load.req_meta
+    finish: Callable[[list[Any] | Exception], object]
 
 
 class _CopyAhead:
@@ -1963,7 +1957,7 @@ class MaruKVConnector(KVConnectorBase_V1, *_HYBRID_SUPPORT):
             bounding same-CUDA-context interference with model steps.
             Default: 0 (submit all loads immediately). Set a positive value
             to enable the cap as a fallback safety guard.
-        maru_load_read_depth: int - Maximum live chunk READ batches in the
+        maru_load_read_depth: int - Maximum live READ batches in the
             loader's window across loads (default: 2).
             Cancelled READs leave the window but hold their slots until completion.
         maru_log_timing: bool - Emit per-request timing diagnostics to stderr:
@@ -5132,13 +5126,19 @@ class MaruWorkerConnector:
             if not self._stop_if_unconfirmed(e, req_id=req_meta.req_id):
                 self._fail_load(req_meta, e)
         finally:
-            if not any(f.req_meta is req_meta for f in self._node_reads):
-                self._deferred_load_accounted(req_meta.req_id)
+            left_read = any(f.req_meta is req_meta for f in self._node_reads)
+            if not left_read:
+                self._deferred_load_accounted(
+                    req_meta.req_id, wait_for_copy=bool(req_meta.group_block_ids)
+                )
             with self._loader_jobs_lock:
                 self._loader_jobs -= 1
                 last = self._loader_jobs <= 0
             if last:
                 self._finish_node_reads()
+            elif left_read and req_meta.group_block_ids:
+                # Bound the READs left in flight, as _advance_read_window does.
+                self._finish_node_reads(self._load_read_depth - 1)
 
     def _group_load_job(
         self,
@@ -5146,15 +5146,9 @@ class MaruWorkerConnector:
         device: torch.device,
         queued: torch.cuda.Event,
     ) -> None:
-        """Retrieve and place a parked request's objects off-thread.
+        """Retrieve a parked request's objects and place them after ``queued``.
 
-        Copies run on the deferred stream after ``queued``, the compute
-        stream's work at submission; ``get_finished_loading`` reports the
-        request once its own event fires, and vLLM resumes it then. A
-        node load waits for its copies here, batch by batch
-        (``_load_group_leased``), and is reported once it returns; on
-        maru_node its last batch parks instead and is reported once its
-        copies end (``_settle_parked_loads``).
+        The node loader reports the request once its last copy event fires.
         """
         refs: list[Any] = []
         try:
@@ -5222,10 +5216,6 @@ class MaruWorkerConnector:
                     self._deferred_stream, objects, refs, req_id=req_meta.req_id
                 )
             self._fail_load(req_meta, e)
-        finally:
-            with self._deferred_lock:
-                self._inflight_deferred_req_ids.discard(req_meta.req_id)
-                self._abandoned_req_ids.discard(req_meta.req_id)
 
     def _group_load_plan(
         self, req_meta: MaruReqMeta
@@ -5316,27 +5306,13 @@ class MaruWorkerConnector:
         stream: torch.cuda.Stream | None,
         offthread: bool,
     ) -> tuple[int, int] | None:
-        """Load a node request's objects in leased batches.
+        """Load as many group objects as there are staging slots per batch.
 
-        A read lease holds its bytes until it
-        is released, so each batch is placed on ``stream``, its copies are
-        waited for, and its leases go back before the next batch is read. A
-        batch takes at most the slots ``retrieve_capacity`` reports; on the
-        loader thread (``offthread``) a load that finds none free waits
-        briefly for one, and its slabs are staged on the device first (see
-        ``_place_chunk``). All or nothing, as ``_retrieve_group_objects``: a
-        batch that cannot be read or placed fails the request, and vLLM
-        recomputes it over every block of the load. The leases of a batch
-        whose copies cannot be waited for are kept, as a copy may still read
-        them. On a maru_node loader thread the last batch is not waited for:
-        the request parks (``_parked_loads``), and its reads go back and it
-        is reported once its copies end (``_settle_parked_loads``); a batch
-        short of slots first waits for the parked loads' copies
-        (``_free_parked_slots``).
+        The loader parks the final batch until its copies finish. A load
+        that fits in one batch can leave its READ for the next loader job.
 
         Returns:
-            ``(hit chunks, objects placed)``, or None after reporting the
-            failure.
+            (Hit chunks, objects placed), or None on failure or a deferred READ.
         """
         planned = self._group_load_plan(req_meta)
         if planned is None:
@@ -5351,74 +5327,134 @@ class MaruWorkerConnector:
         while start < len(keys):
             if self._stopped is not None:
                 return None
+            remaining = len(keys) - start
             if park:
                 wanted = min(
-                    self._leased_batch_size(handler, len(keys) - start, False),
-                    len(keys) - start,
+                    self._leased_batch_size(handler, remaining, False), remaining
                 )
+                if self._node_reads:
+                    keep = (
+                        self._read_window_keep(last=False) if wanted == remaining else 0
+                    )
+                    self._finish_node_reads(keep)
+                    # The previous READs' copies can still hold this batch's slots.
+                    wanted = remaining
                 if not self._free_parked_slots(handler, max(1, wanted)):
                     return None
-            n = min(
-                self._leased_batch_size(handler, len(keys) - start, offthread),
-                len(keys) - start,
-            )
+            n = min(self._leased_batch_size(handler, remaining, offthread), remaining)
             if n <= 0:
                 self._fail_load(req_meta, RuntimeError("no staging slot free"))
                 return None
             batch = slice(start, start + n)
             batches += 1
-            infos: list[Any] = []
-            refs: list[Any] = []
-            event: Any = None
-            try:
-                infos = list(self._batch_retrieve_all(keys[batch]))
-                if self._stopped is not None:
-                    self._release(infos, handler)  # kept
+            defer = (
+                park
+                and n == len(keys)
+                and self._leased_load(req_meta)
+                and self._read_window_keep(last=True) > 0
+            )
+            place = functools.partial(
+                self._place_leased_group_batch,
+                req_meta,
+                hit,
+                plan[batch],
+                device,
+                stream,
+                stage=offthread,
+                park=park and batch.stop == len(keys),
+                batches=batches,
+                deferred=defer,
+            )
+            if defer:
+                try:
+                    started = handler.start_retrieve(keys)
+                except Exception as e:
+                    self._fail_load(req_meta, e)
                     return None
-                missing = n - sum(info is not None for info in infos)
-                if len(infos) != n or missing:
-                    if self._node_mode and len(infos) == n:
-                        raise self._load_miss(infos, "objects")
-                    raise RuntimeError(f"{missing} of {n} objects missing")
-                placed = list(zip(plan[batch], infos, strict=True))
+                self._node_reads.append(_NodeRead(req_meta, started, place))
+                return None
+            try:
+                answer = self._batch_retrieve_all(keys[batch])
+            except Exception as e:
+                answer = e
+            if not place(answer):
+                return None
+            start += n
+        return hit, len(keys)
+
+    def _place_leased_group_batch(
+        self,
+        req_meta: MaruReqMeta,
+        hit: int,
+        items: list[tuple[GroupCache, int, int | None]],
+        device: torch.device,
+        stream: torch.cuda.Stream | None,
+        answer: list[Any] | Exception,
+        *,
+        stage: bool,
+        park: bool,
+        batches: int,
+        deferred: bool,
+    ) -> bool:
+        """Place a complete group batch and hold its leases until its copies end."""
+        infos: list[Any] = []
+        refs: list[Any] = []
+        event = None
+        drain = not deferred
+        try:
+            if isinstance(answer, Exception):
+                raise answer
+            infos = answer
+            if self._kept_if_stopped(infos):
+                return False
+            n = len(items)
+            missing = n - sum(info is not None for info in infos)
+            if len(infos) != n or missing:
+                if self._node_mode and len(infos) == n:
+                    raise self._load_miss(infos, "objects")
+                raise RuntimeError(f"{missing} of {n} objects missing")
+            placed = [(*item, info) for item, info in zip(items, infos, strict=True)]
+            # A deferred answer can be taken outside the original loader job.
+            with torch.cuda.stream(stream) if deferred else nullcontext():
+                drain = True
                 self._place_group_objects(
                     req_meta,
-                    (
-                        hit,
-                        [(c, ci, layer, info) for (c, ci, layer), info in placed],
-                    ),
+                    (hit, placed),
                     device,
-                    stage=offthread,
+                    stage=stage,
                     refs=refs,
                 )
                 if stream is not None:
-                    if park and start + n == len(keys):
+                    if park:
                         event = stream.record_event()
                     else:
                         stream.synchronize()
-            except Exception as e:
-                if self._stop_if_unconfirmed(e, infos, refs, req_id=req_meta.req_id):
-                    return None
-                if self._drain_load_stream(stream, infos, refs, req_id=req_meta.req_id):
-                    self._release(infos, handler)
-                self._fail_load(req_meta, e)
-                return None
             if event is not None:
                 ct = self._kv_chunk_tokens
+                chunk_keys = self._slice_chunk_keys(req_meta)[
+                    req_meta.load_start_token // ct : hit
+                ]
                 with self._deferred_lock:
                     self._parked_loads[req_meta.req_id] = (
                         req_meta,
                         deque([(event, [infos, refs], req_meta)]),
-                        self._slice_chunk_keys(req_meta)[
-                            req_meta.load_start_token // ct : hit
-                        ],
+                        chunk_keys,
                         batches,
                     )
-                self._settle_parked_loads()
-                break
-            self._release(infos, handler)
-            start += n
-        return hit, len(keys)
+        except Exception as e:
+            if self._stop_if_unconfirmed(e, infos, refs, req_id=req_meta.req_id):
+                return False
+            if not drain or self._drain_load_stream(
+                stream, infos, refs, req_id=req_meta.req_id
+            ):
+                self._release(infos)
+            self._fail_load(req_meta, e)
+            return False
+        if event is None:
+            self._release(infos)
+        else:
+            self._settle_parked_loads()
+        return True
 
     def _place_group_objects(
         self,
@@ -6079,10 +6115,15 @@ class MaruWorkerConnector:
             self._release_reads(refs)
         self._fail_deferred_load(req_meta)
 
-    def _deferred_load_accounted(self, req_id: str) -> None:
-        """This load is accounted for now, however it ended. An abort
-        arriving after this point finds the queued copies themselves."""
+    def _deferred_load_accounted(
+        self, req_id: str, *, wait_for_copy: bool = False
+    ) -> None:
+        """A parked group load keeps its ID until its copy event fires."""
         with self._deferred_lock:
+            if wait_for_copy and (
+                req_id in self._parked_loads or self._stopped is not None
+            ):
+                return
             self._inflight_deferred_req_ids.discard(req_id)
             self._abandoned_req_ids.discard(req_id)
 
@@ -6879,7 +6920,9 @@ class MaruWorkerConnector:
                 elif not self._issue_leased_batch(load, batch, infos):
                     return
             if load.window:
-                self._node_reads.append(_NodeRead(load, *load.window.popleft()))
+                batch, started = load.window.popleft()
+                finish = functools.partial(self._finish_leased_read, load, batch)
+                self._node_reads.append(_NodeRead(req_meta, started, finish))
             else:
                 self._end_leased_load(load)
         except BaseException:
@@ -6895,13 +6938,16 @@ class MaruWorkerConnector:
 
     def _advance_read_window(self, load: _LeasedLoad, last: bool) -> bool:
         """Make room for the next post, taking older loads' answers first."""
-        keep = self._load_read_depth - 1
+        keep = self._read_window_keep(last)
+        self._finish_node_reads(max(0, keep - len(load.window)))
+        return self._drain_read_window(load, min(1, keep) if last else keep)
+
+    def _read_window_keep(self, last: bool) -> int:
         if last:
             with self._loader_jobs_lock:
                 if self._loader_jobs <= 1:
-                    keep = 0
-        self._finish_node_reads(max(0, keep - len(load.window)))
-        return self._drain_read_window(load, min(1, keep) if last else keep)
+                    return 0
+        return self._load_read_depth - 1
 
     def _drain_read_window(self, load: _LeasedLoad, keep: int) -> bool:
         """Take FIFO answers until at most ``keep`` unanswered batches remain."""
@@ -6937,14 +6983,17 @@ class MaruWorkerConnector:
     def _cancel_read_window(self, load: _LeasedLoad) -> None:
         while load.window and self._stopped is None:
             _, started = load.window.popleft()
-            try:
-                started.cancel()
-            except Exception:
-                _KEPT_UNTIL_EXIT.append((self, (started,)))
-                logger.exception(
-                    "Maru: could not cancel READ of req %s", load.req_meta.req_id
-                )
+            self._cancel_retrieve(started, load.req_meta.req_id)
         self._kept_if_stopped(load)
+
+    def _cancel_retrieve(self, started: Any, req_id: str) -> None:
+        if self._kept_if_stopped(started):
+            return
+        try:
+            started.cancel()
+        except Exception:
+            _KEPT_UNTIL_EXIT.append((self, (started,)))
+            logger.exception("Maru: could not cancel READ of req %s", req_id)
 
     def _settle_leased(
         self, load: _LeasedLoad, block: bool, oldest: bool = False
@@ -7185,25 +7234,48 @@ class MaruWorkerConnector:
         self, fetch: _NodeRead, error: Exception | None = None
     ) -> None:
         """Take a previous load's last READ and account for that load."""
-        load, batch = fetch.load, fetch.batch
-        req_meta = load.req_meta
+        req_id = fetch.req_meta.req_id
+        answer = error
         try:
-            if self._stopped is not None:
-                return
-            if error is not None:
-                load.window.append((batch, fetch.started))
-                self._fail_leased(load, batch.rest, error)
-            elif self._take_leased_read(load, batch, fetch.started):
+            if self._stopped is None:
+                if error is not None:
+                    self._cancel_retrieve(fetch.started, req_id)
+                else:
+                    try:
+                        answer = list(fetch.started.result())
+                    except Exception as e:
+                        answer = e
+                if not self._kept_if_stopped(answer):
+                    try:
+                        fetch.finish(answer)
+                    except Exception as e:
+                        if self._stopped is not None:
+                            raise
+                        self._deferred_load_failed(fetch.req_meta, e, [answer])
+        except Exception:
+            _KEPT_UNTIL_EXIT.append((self, (fetch, answer)))
+            logger.exception("Maru: could not finish READ of req %s", req_id)
+            return
+        finally:
+            self._kept_if_stopped(fetch)
+        self._deferred_load_accounted(
+            req_id, wait_for_copy=bool(fetch.req_meta.group_block_ids)
+        )
+
+    def _finish_leased_read(
+        self, load: _LeasedLoad, batch: _LeasedBatch, answer: list[Any] | Exception
+    ) -> None:
+        try:
+            if isinstance(answer, Exception):
+                self._fail_leased(load, batch.rest, answer)
+            elif self._issue_leased_batch(load, batch, answer):
                 self._end_leased_load(load)
         except Exception as e:
             try:
                 self._settle_leased(load, True)
             except Exception:
                 logger.error("Maru: could not release load batches", exc_info=True)
-            self._deferred_load_failed(req_meta, e, [])
-        finally:
-            self._kept_if_stopped(fetch)
-            self._deferred_load_accounted(req_meta.req_id)
+            self._deferred_load_failed(load.req_meta, e, [])
 
     def _settle_parked_loads(self, wait: bool = False) -> bool:
         """Give back the batches of parked loads whose copies ended, oldest
@@ -7257,6 +7329,8 @@ class MaruWorkerConnector:
                     finished.append(self._parked_loads.pop(req_id))
         self._release_reads(released)
         for req_meta, _, chunk_keys, batches in finished:
+            if req_meta.group_block_ids:
+                self._deferred_load_accounted(req_meta.req_id)
             self._leased_load_done(req_meta, chunk_keys, batches)
         if failed is not None:
             self._parked_load_failed(*failed)
@@ -7283,6 +7357,8 @@ class MaruWorkerConnector:
         req_meta, pending, *_ = load
         rest = pending[0][2] if pending else req_meta
         pending.clear()
+        if req_meta.group_block_ids:
+            self._deferred_load_accounted(req_id)
         self._fail_deferred_load(rest)
 
     def _leased_batch_size(self, handler: Any, chunks: int, offthread: bool) -> int:

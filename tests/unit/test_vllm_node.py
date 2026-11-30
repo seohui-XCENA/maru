@@ -2582,6 +2582,10 @@ def kept_reads(worker) -> list[CpuReadLease]:
             found.append(item)
         elif isinstance(item, connector_module._LeasedLoad):
             walk(item.pending)
+        elif isinstance(item, connector_module._NodeRead):
+            walk(item.finish)
+        elif isinstance(item, functools.partial):
+            walk(item.args)
         elif isinstance(item, list | tuple | deque):
             for each in item:
                 walk(each)
@@ -2591,7 +2595,7 @@ def kept_reads(worker) -> list[CpuReadLease]:
 
     walk(kept_by(worker))
     walk(worker._parked_loads)
-    walk([fetch.load.pending for fetch in worker._node_reads])
+    walk(worker._node_reads)
     return found
 
 
@@ -2842,9 +2846,10 @@ def fetch_factory(request):
                 gate.set()
 
 
-def fetching_loader(monkeypatch, depth: int = 2, factory=Fetch, **kwargs):
+def fetching_loader(monkeypatch, depth: int = 2, factory=Fetch, groups=False, **kwargs):
     """A loader posting two chunks per READ to a controlled handler."""
-    worker, stream, log, reads = parked_loader(monkeypatch, pipeline=2, **kwargs)
+    build = group_loader if groups else parked_loader
+    worker, stream, log, reads = build(monkeypatch, pipeline=2, **kwargs)
     worker._load_read_depth = depth
     fetches: list[Fetch] = []
 
@@ -2858,10 +2863,13 @@ def fetching_loader(monkeypatch, depth: int = 2, factory=Fetch, **kwargs):
     return worker, stream, log, reads, fetches
 
 
-def submit(worker, *req_ids: str, chunks: int = 2) -> list[MaruReqMeta]:
+def submit(worker, *req_ids: str, chunks: int = 2, groups=()) -> list[MaruReqMeta]:
     """Queue the parked loads of ``req_ids`` as _try_submit_deferred_load
     does; run() runs them."""
     metas = [parked_meta(req_id, chunks) for req_id in req_ids]
+    for meta in metas:
+        if meta.req_id in groups:
+            meta.group_block_ids = [meta.block_ids, meta.block_ids.copy()]
     with worker._loader_jobs_lock:
         worker._loader_jobs += len(metas)
     with worker._deferred_lock:
@@ -2874,6 +2882,11 @@ def submit(worker, *req_ids: str, chunks: int = 2) -> list[MaruReqMeta]:
 def run(worker, *metas: MaruReqMeta) -> None:
     """Run queued loader jobs in order, on this thread."""
     for meta in metas:
+        if meta.group_block_ids:
+            worker._run_load_job(
+                meta, worker._group_load_job, meta, torch.device("cpu"), Done()
+            )
+            continue
         worker._run_load_job(
             meta,
             worker._deferred_load_job,
@@ -2889,6 +2902,266 @@ def in_flight(worker) -> list[str]:
 
 def loaded(worker, req_id: str) -> bool:
     return bool(worker._loaded_request_keys[req_id][1])
+
+
+@pytest.mark.parametrize("groups", [("r1",), ("r2",), ("r1", "r2")])
+def test_group_read_posts_across_loads(monkeypatch, fetch_factory, groups):
+    worker, stream, log, reads, _ = fetching_loader(
+        monkeypatch, groups=True, factory=fetch_factory
+    )
+    active = []
+
+    @contextlib.contextmanager
+    def on_stream(current):
+        active.append(current)
+        try:
+            yield
+        finally:
+            active.pop()
+
+    copied = {}
+
+    def place(meta, objects, device, stage, refs):
+        assert stage and active[-1] is stream
+        copied[meta.req_id] = [item[-1] for item in objects[1]]
+        log.append(f"copy {meta.req_id}")
+
+    monkeypatch.setattr(torch.cuda, "stream", on_stream)
+    worker._place_group_objects = place
+    first, second, last = submit(worker, "r1", "r2", "r3", groups=groups)
+    run(worker, first)
+    assert log == ["read 0"] and in_flight(worker) == ["r1"]
+    run(worker, second)
+    assert log == ["read 0", "read 2", "wait f0", "copy r1"]
+    assert in_flight(worker) == ["r2"]
+    run(worker, last)
+    assert log[4:] == ["read 4", "wait f1", "copy r2", "wait f2", "copy r3"]
+    for i, meta in enumerate((first, second)):
+        if meta.req_id in groups:
+            assert list(map(id, copied[meta.req_id])) == list(
+                map(id, reads[2 * i : 2 * i + 2])
+            )
+    assert worker.get_finished_loading() is None and not released(worker)
+    for event in stream.events:
+        event.ended = True
+    assert worker.get_finished_loading() == {"r1", "r2", "r3"}
+    assert list(map(id, released(worker))) == list(map(id, reads))
+
+
+@pytest.mark.parametrize(
+    ("slots", "answered"), [(3, True), (3, False), (2, False), (None, True)]
+)
+def test_group_read_is_taken_before_the_next_load(monkeypatch, slots, answered):
+    worker, stream, log, _, fetches = fetching_loader(
+        monkeypatch, groups=True, slots=slots
+    )
+    ids = ("g1", "g2", "g3")
+    first, second, last = submit(worker, *ids, groups=ids)
+    run(worker, first)
+    fetches[0].answered = answered
+    run(worker, second, last)
+    assert log.index("copy g1") < log.index("read 2")
+    assert log.count("copy g2") == 1
+    for event in stream.events:
+        event.ended = True
+    assert worker.get_finished_loading() == set(ids)
+
+
+@pytest.mark.parametrize("depth", [2, 3, 4])
+def test_group_reads_reach_but_do_not_exceed_depth(monkeypatch, depth):
+    worker, stream, log, _, _ = fetching_loader(monkeypatch, depth=depth, groups=True)
+    ids = tuple(f"g{i}" for i in range(6))
+    run(worker, *submit(worker, *ids, groups=ids))
+    outstanding = peak = 0
+    for action in log:
+        if action.startswith("read "):
+            outstanding += 1
+            peak = max(peak, outstanding)
+        elif action.startswith("copy "):
+            outstanding -= 1
+        assert 0 <= outstanding <= depth
+    assert outstanding == 0 and peak == depth
+    for event in stream.events:
+        event.ended = True
+    assert worker.get_finished_loading() == set(ids)
+    assert not worker._node_reads and not worker._inflight_deferred_req_ids
+
+
+@pytest.mark.parametrize("failure", ["miss", "result", "done", "copy"])
+def test_group_read_failure_reports_only_its_request(
+    monkeypatch, fetch_factory, failure, caplog
+):
+    worker, stream, log, reads, fetches = fetching_loader(
+        monkeypatch, depth=3, groups=True, factory=fetch_factory
+    )
+    ids = ("good", "bad", "last")
+    good, bad, last = submit(worker, *ids, groups=ids)
+    run(worker, good, bad)
+    assert in_flight(worker) == ["good", "bad"]
+    failed = fetches[1]
+    if failure == "miss":
+        failed.reads[-1] = None
+        worker._handler.last_retrieve_misses.return_value = {"reader:timeout": 1}
+    elif failure == "result":
+        failed.error = StorageUnavailableError("READ failed")
+    elif failure == "done":
+        failed.done = Mock(side_effect=StorageUnavailableError("poll failed"))
+    else:
+        place = worker._place_group_objects
+
+        def fail_copy(meta, *args, **kwargs):
+            if meta is bad:
+                raise ValueError("placement failed")
+            place(meta, *args, **kwargs)
+
+        worker._place_group_objects = fail_copy
+    run(worker, last)
+    assert ("cancel f1" in log) == (failure == "done")
+    assert "copy bad" not in log and log.count("copy good") == 1
+    assert worker._stopped is None
+    assert worker.take_failed_recv_req_ids({"good", "bad", "last"}) == {"bad"}
+    assert not worker.take_failed_load_blocks()
+    if failure == "miss":
+        assert "reader:timeout" in caplog.text
+        assert not stream.events[0].ended
+    for event in stream.events:
+        event.ended = True
+    assert worker.get_finished_loading() == {"good", "bad", "last"}
+    if failure == "miss":
+        assert sum(r is reads[2] for r in released(worker)) == 1
+    assert not worker._inflight_deferred_req_ids
+
+
+def test_group_read_post_error_leaves_the_other_load_in_flight(monkeypatch):
+    worker, stream, log, _, _ = fetching_loader(monkeypatch, groups=True)
+    ids = ("first", "bad", "last")
+    first, bad, last = submit(worker, *ids, groups=ids)
+    run(worker, first)
+    start = worker._handler.start_retrieve.side_effect
+    worker._handler.start_retrieve.side_effect = StorageUnavailableError("post failed")
+    run(worker, bad)
+    assert in_flight(worker) == ["first"] and log == ["read 0"]
+    assert worker.take_failed_recv_req_ids(set(ids)) == {"bad"}
+    assert (
+        worker.get_finished_loading() == {"bad"}
+        and not worker.take_failed_load_blocks()
+    )
+    worker._handler.start_retrieve.side_effect = start
+    run(worker, last)
+    for event in stream.events:
+        event.ended = True
+    assert worker.get_finished_loading() == {"first", "last"}
+
+
+@pytest.mark.parametrize("fallback", ["split", "depth_one", "no_next_job", "layerwise"])
+def test_group_read_synchronous_fallback(monkeypatch, fallback):
+    worker, stream, log, _, _ = fetching_loader(
+        monkeypatch,
+        depth=1 if fallback == "depth_one" else 2,
+        slots=1 if fallback == "split" else None,
+        groups=True,
+    )
+    worker._use_layerwise = fallback == "layerwise"
+    ids = ("group",) if fallback == "no_next_job" else ("group", "next")
+    group, *rest = submit(worker, *ids, groups=ids)
+    run(worker, group)
+    assert not worker._node_reads and "group" in worker._inflight_deferred_req_ids
+    worker._handler.start_retrieve.assert_not_called()
+    batches = [call.args[0] for call in worker._handler.batch_retrieve.call_args_list]
+    if fallback == "split":
+        assert batches == [["a"], ["b"]]
+        assert log == ["read 0", "copy group", "release [0]", "read 1", "copy group"]
+    else:
+        assert batches == [["a", "b"]] and log == ["read 0", "copy group"]
+    assert len(stream.events) == 1
+    assert worker.get_finished_loading() is None
+    stream.events[0].ended = True
+    assert worker.get_finished_loading() == {"group"}
+    assert "group" not in worker._inflight_deferred_req_ids
+    run(worker, *rest)
+
+
+@pytest.mark.parametrize("already_answered", [False, True], ids=["reading", "copying"])
+def test_group_read_abort_keeps_inflight_until_the_copy_event(
+    monkeypatch, already_answered
+):
+    worker, stream, _, reads, _ = fetching_loader(monkeypatch, groups=True)
+    ids = ("group", "next")
+    group, following = submit(worker, *ids, groups=ids)
+    if already_answered:
+        start = worker._handler.start_retrieve.side_effect
+
+        def answered(keys):
+            fetch = start(keys)
+            fetch.answered = True
+            return fetch
+
+        worker._handler.start_retrieve.side_effect = answered
+    run(worker, group)
+    worker.handle_preemptions(MaruConnectorMetadata(finished_req_ids={"group"}))
+    assert in_flight(worker) == ([] if already_answered else ["group"])
+    assert "group" in worker._inflight_deferred_req_ids
+    assert worker.get_finished_loading() is None and not released(worker)
+    run(worker, following)
+    assert not worker._node_reads and "group" in worker._inflight_deferred_req_ids
+    assert worker.get_finished_loading() is None and not released(worker)
+    event, _, _ = worker._parked_loads["group"][1][0]
+    event.ended = True
+    assert worker.get_finished_loading() == {"group"} and released(worker) == reads[:2]
+    assert "group" not in worker._inflight_deferred_req_ids
+    assert worker.get_finished_loading() is None
+
+
+def test_group_read_cuda_stop_keeps_the_next_read(monkeypatch, fetch_factory):
+    worker, _, log, reads, fetches = fetching_loader(
+        monkeypatch, groups=True, factory=fetch_factory
+    )
+    ids = ("g1", "g2", "g3")
+    first, second, last = submit(worker, *ids, groups=ids)
+    arg = object()
+
+    def fail_place(meta, objects, device, stage, refs):
+        refs.append(arg)
+        raise cuda_error()
+
+    worker._place_group_objects = fail_place
+    run(worker, first, second, last)
+    assert log == ["read 0", "read 2", "wait f0"]
+    assert stopped(worker, "req g1") and holds(worker, arg)
+    assert worker._inflight_deferred_req_ids == set(ids)
+    assert all(holds(worker, read) for read in reads[:2])
+    assert any(
+        isinstance(obj, connector_module._NodeRead)
+        and obj.started is fetches[1]
+        and obj.req_meta is second
+        for obj in kept_by(worker)
+    )
+    worker._handler.release_retrieved.assert_not_called()
+    assert not worker._deferred_done and not worker._failed_recv_req_ids
+    assert not worker._failed_load_blocks and not worker._node_reads
+
+
+@pytest.mark.parametrize("failure", ["query", "drain"])
+def test_last_job_keeps_pending_reads_when_handler_stop_raises(monkeypatch, failure):
+    worker, stream, log, reads, _ = fetching_loader(monkeypatch, depth=3, groups=True)
+    first, second, last = submit(worker, "g1", "g2", "gate", groups=("g1", "g2"))
+    run(worker, first, second)
+    pending = list(worker._node_reads)
+    assert in_flight(worker) == ["g1", "g2"]
+    worker._handler.stop.side_effect = OSError("storage close failed")
+    if failure == "query":
+        stream.record_event = FailedQuery
+    else:
+        pending[0].finish = Mock(side_effect=ValueError("placement failed"))
+        stream.synchronize = Mock(side_effect=cuda_error())
+    worker._run_load_job(last, lambda: None)
+    assert stopped(worker, "req g1") and not worker._node_reads
+    assert all(holds(worker, fetch) for fetch in pending)
+    assert all(holds(worker, read) for read in reads[:2])
+    assert "wait f1" not in log and "cancel f1" not in log
+    worker._handler.release_retrieved.assert_not_called()
+    assert worker._inflight_deferred_req_ids == {"g1", "g2"}
+    assert not worker._deferred_done and not worker._failed_recv_req_ids
 
 
 def test_a_fetch_depth_below_one_is_refused():
@@ -3308,13 +3581,15 @@ def test_a_stop_keeps_a_fetch_in_flight_unread(monkeypatch):
     assert not worker._inflight_deferred_req_ids
 
 
-@pytest.mark.parametrize("chunks", [2, 6])
+@pytest.mark.parametrize(
+    "chunks, group", [(2, False), (6, False), pytest.param(2, True, id="group_read")]
+)
 def test_shutdown_takes_the_answer_of_a_fetch_in_flight_before_closing(
-    monkeypatch, chunks
+    monkeypatch, chunks, group
 ):
     """The last loader job takes it and queues its copies; shutdown gives
     the reads back once they drained, then closes the handler."""
-    worker, _, log, _, _ = fetching_loader(monkeypatch)
+    worker, _, log, _, _ = fetching_loader(monkeypatch, groups=group)
     worker._handler.close.side_effect = lambda: log.append("close")
     worker._deferred_executor = ThreadPoolExecutor(max_workers=1)
     hold, gate, waiting = threading.Event(), threading.Event(), threading.Event()
@@ -3326,22 +3601,25 @@ def test_shutdown_takes_the_answer_of_a_fetch_in_flight_before_closing(
     layers = [("layer", torch.zeros(1), 0)]
     meta = parked_meta("r1", chunks)
     worker._submit_load_job(parked_meta("hold"), hold.wait, 5)
-    worker._submit_load_job(
-        meta,
-        worker._deferred_load_job,
-        meta,
-        layers,
-        torch.device("cpu"),
-    )
+    if group:
+        meta.group_block_ids = [meta.block_ids, meta.block_ids.copy()]
+        worker._submit_load_job(
+            meta, worker._group_load_job, meta, torch.device("cpu"), Done()
+        )
+    else:
+        worker._submit_load_job(
+            meta, worker._deferred_load_job, meta, layers, torch.device("cpu")
+        )
     worker._submit_load_job(parked_meta("gate"), held)
     hold.set()
-    assert waiting.wait(5)
-    # r1's job ended with its FETCH in flight: the gate job follows it
-    assert in_flight(worker) == ["r1"]
-    assert log.count("copy r1") == chunks // 2 - 1
-    closing = threading.Thread(target=worker.shutdown)
-    closing.start()
-    gate.set()
+    try:
+        assert waiting.wait(5)
+        assert in_flight(worker) == ["r1"]
+        assert log.count("copy r1") == chunks // 2 - 1
+        closing = threading.Thread(target=worker.shutdown)
+        closing.start()
+    finally:
+        gate.set()
     closing.join(10)
     assert not closing.is_alive()
     last = chunks // 2 - 1

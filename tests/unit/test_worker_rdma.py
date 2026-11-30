@@ -1423,6 +1423,60 @@ def test_connector_window_miss_keeps_cancelled_read_pinned_until_done(
     assert env.reader.capacity() == env.reader.slot_count
 
 
+@pytest.mark.parametrize("timeout", [False, True])
+def test_group_read_keeps_pins_until_completion_and_slots_until_copy(
+    env, client, monkeypatch, timeout
+):
+    from tests.unit.test_vllm_node import group_loader, run, submit
+
+    worker, stream, _, _ = group_loader(monkeypatch)
+    worker._handler = client
+    group, last = submit(worker, "group", "last", groups=("group",))
+    clock = 100.0
+    monkeypatch.setattr(time, "monotonic", lambda: clock)
+    client._server.lookup_and_pin = lambda keys: (
+        [env.outcome(i * PAGE, pin=k.key) for i, k in enumerate(keys)],
+        "server",
+        client.node_epoch,
+    )
+    transport = env.reader.transport
+    transport.stall()
+
+    def sync_retrieve(keys):
+        pending = client.start_retrieve(keys)
+        transport.finish_stalled()
+        env.reader.progress()
+        return pending.result()
+
+    worker._batch_retrieve_all = sync_retrieve
+    run(worker, group)
+    (read,) = worker._node_reads
+    assert not read.started.done() and not env.unpins
+    assert env.reader.capacity() == 2 and not stream.events
+    if timeout:
+        clock += 2
+    else:
+        assert transport.finish_stalled() == 1
+        env.reader.progress()
+    assert read.started.done()
+    worker._run_load_job(last, lambda: None)
+    if timeout:
+        assert client.last_retrieve_misses() == {"reader:timeout": 2}
+        assert env.reader.snapshot()["kept_slots"] == 2
+        assert env.reader.capacity() == 0
+        assert not env.unpins and not stream.events
+        assert worker.take_failed_recv_req_ids({"group", "last"}) == {"group"}
+        assert not worker.take_failed_load_blocks()
+        assert transport.finish_stalled() == 1
+        env.reader.progress()
+    else:
+        assert env.reader.capacity() == 2 and env.unpins == ["a", "b"]
+        assert worker.get_finished_loading() is None
+        stream.events[0].ended = True
+    assert worker.get_finished_loading() == {"group"}
+    assert env.unpins == ["a", "b"] and env.reader.capacity() == 4
+
+
 def run_sender(client):
     task = client._sends.popleft()
     task()
